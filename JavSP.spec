@@ -1,12 +1,11 @@
 # -*- mode: python ; coding: utf-8 -*-
-# JavSP macOS 打包配置（onedir 模式：可执行文件 + config.yml/data/image 独立放置）
+# JavSP Windows 打包配置（PyInstaller 6，onedir 模式）
+# 产物 dist/JavSP/：JavSP.exe + _internal/；config.yml/data/image 由 build_windows.bat 复制到 exe 旁
 
 import os
 from PyInstaller.utils.hooks import collect_all
 
-block_cipher = None
-
-# playwright 需要完整收集（含 driver）
+# playwright 需要完整收集（含 node 驱动）
 playwright_datas, playwright_binaries, playwright_hiddenimports = collect_all('playwright')
 
 a = Analysis(
@@ -32,12 +31,9 @@ a = Analysis(
     excludes=['unittest', 'pytest', 'torch',
               'PyQt6', 'PySide6', 'matplotlib', 'pandas', 'numpy', 'scipy',
               'IPython', 'zmq', 'jupyter', 'notebook', 'sqlalchemy'],
-    win_no_prefer_redirects=False,
-    win_private_assemblies=False,
-    cipher=block_cipher,
     noarchive=False,
 )
-pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+pyz = PYZ(a.pure)
 
 exe = EXE(
     pyz,
@@ -55,7 +51,6 @@ exe = EXE(
 coll = COLLECT(
     exe,
     a.binaries,
-    a.zipfiles,
     a.datas,
     strip=False,
     upx=False,

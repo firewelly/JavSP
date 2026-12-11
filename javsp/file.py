@@ -14,7 +14,7 @@ __all__ = ['scan_movies', 'get_fmt_size', 'get_remaining_path_len', 'replace_ill
 
 
 from javsp.avid import *
-from javsp.lib import re_escape
+from javsp.lib import re_escape, strip_video_marker
 from javsp.config import Cfg
 from javsp.datatype import Movie
 
@@ -43,7 +43,7 @@ def scan_movies(root: str) -> List[Movie]:
                     dirnames.remove(name)
 
         for file in filenames:
-            ext = os.path.splitext(file)[1].lower()
+            ext = os.path.splitext(strip_video_marker(file))[1].lower()
             if ext in Cfg().scanner.filename_extensions:
                 fullpath = os.path.join(dirpath, file)
                 # 忽略小于指定大小的文件

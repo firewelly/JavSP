@@ -7,7 +7,7 @@ import logging
 from functools import cached_property
 
 from javsp.config import Cfg
-from javsp.lib import resource_path, detect_special_attr
+from javsp.lib import resource_path, detect_special_attr, strip_video_marker
 
 
 logger = logging.getLogger(__name__)
@@ -43,6 +43,7 @@ class MovieInfo:
         self.magnet = None          # 磁力链接
         self.serial = None          # 系列
         self.actress = None         # 出演女优
+        self.actress_links = None   # 出演女优的个人页链接，与actress同序: [{'name': str, 'link': str|None}, ...]
         self.actress_pics = None    # 出演女优的头像。单列一个字段，便于满足不同的使用需要
         self.director = None        # 导演
         self.duration = None        # 影片时长
@@ -189,19 +190,19 @@ class Movie:
         dir = os.path.dirname(self.files[0])
         if len(self.files) == 1:
             fullpath = self.files[0]
-            ext = os.path.splitext(fullpath)[1]
+            ext = os.path.splitext(strip_video_marker(fullpath))[1]
             newpath = os.path.join(self.save_dir, self.basename + ext)
             move_file(fullpath, newpath)
             new_paths.append(newpath)
         else:
             for i, fullpath in enumerate(self.files, start=1):
-                ext = os.path.splitext(fullpath)[1]
+                ext = os.path.splitext(strip_video_marker(fullpath))[1]
                 newpath = os.path.join(self.save_dir, self.basename + f'-CD{i}' + ext)
                 move_file(fullpath, newpath)
                 new_paths.append(newpath)
         self.new_paths = new_paths
-        if len(os.listdir(dir)) == 0:
-            #如果移动文件后目录为空则删除该目录
+        if len(os.listdir(dir)) == 0 and os.path.abspath(dir) != os.path.abspath(os.getcwd()):
+            #如果移动文件后目录为空则删除该目录（Windows下不能删除作为cwd的扫描根目录）
             os.rmdir(dir)
 
 

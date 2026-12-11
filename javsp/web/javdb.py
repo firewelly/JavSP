@@ -1,15 +1,21 @@
 """从JavDB抓取数据"""
 import os
+import random
 import re
+import time
 import logging
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import lxml.html
+from lxml import etree
+import requests
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
 from javsp.web.base import Request
 from javsp.web.exceptions import *
+from javsp.web.pwcommon import launch_context, close_context
 from javsp.func import *
 from javsp.avid import guess_av_type
 from javsp.config import Cfg, CrawlerID
@@ -19,8 +25,21 @@ from javsp.datatype import MovieInfo, GenreMap
 logger = logging.getLogger(__name__)
 genre_map = GenreMap('data/genre_javdb.csv')
 permanent_url = 'https://javdb.com'
-# JavDB 官方域名屏蔽日本地区IP（代理出口在日本），改用国内可直连镜像站 javdb575.com，不走代理
-base_url = 'https://javdb575.com'
+MIRROR_URL = 'https://javdb582.com'
+
+
+def _resolve_base_url():
+    """根据 javdb_site 配置选择主站或镜像站；auto 时配置了代理用主站，否则用镜像"""
+    site = Cfg().network.javdb_site
+    if site == 'official':
+        return permanent_url
+    if site == 'mirror':
+        return MIRROR_URL
+    return permanent_url if Cfg().network.proxy_server is not None else MIRROR_URL
+
+
+# JavDB 官方域名可能屏蔽部分地区 IP，因此 auto 模式在无代理时回退到国内镜像 javdb582.com
+base_url = _resolve_base_url()
 
 request = Request()
 request.headers['Accept-Language'] = 'zh-CN,zh;q=0.9,zh-TW;q=0.8,en-US;q=0.7,en;q=0.6,ja;q=0.5'
@@ -31,9 +50,39 @@ USER_AGENT = (
     'Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0'
 )
 
+# 可用的浏览器引擎: Edge(优先) / Firefox / Chromium
+# 均使用持久化profile + 有头模式，以便通过年龄确认与登录墙（可用 JAVSP_HEADLESS=1 强制无头）
+_ENGINES = ('msedge', 'firefox', 'chromium')
+_working_engine = None
+# 供 parallel_crawler 计算线程等待时间：Playwright 需启动浏览器，且登录墙恢复最长等待30分钟
+CRAWLER_TIMEOUT = 2400
+
+
+def _candidate_engines() -> list:
+    """返回本次尝试的浏览器引擎列表；auto 时优先使用上次成功的引擎"""
+    configured = Cfg().network.javdb_browser
+    engines = list(_ENGINES) if configured == 'auto' else [configured]
+    if _working_engine in engines:
+        engines.remove(_working_engine)
+        engines.insert(0, _working_engine)
+    return engines
+
+
+INIT_SCRIPT = """
+Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+window.chrome = window.chrome || { runtime: {} };
+"""
+
+
+def _launch_context(p, proxy, engine):
+    """按引擎启动带持久化profile的有头会话"""
+    browser, context = launch_context(p, proxy, user_agent=USER_AGENT, engine=engine)
+    context.add_init_script(INIT_SCRIPT)
+    return browser, context
+
 
 def _get_proxy_settings():
-    # javdb575 为国内可直连镜像，访问它不需要代理
+    # 镜像站为国内可直连地址，不使用代理；主站通过 network.proxy_server 访问
     if base_url != permanent_url:
         return None
     proxy_url = Cfg().network.proxy_server
@@ -44,6 +93,136 @@ def _get_proxy_settings():
     if server.startswith('socks5h://'):
         server = 'socks5://' + server[len('socks5h://'):]
     return {'server': server}
+
+
+def _interactive_login(proxy):
+    """弹出有头浏览器窗口停在登录页，等待用户手动登录javdb
+
+    登录态保存到持久profile，之后的刮削自动携带；用户关闭窗口视为放弃。
+    """
+    with sync_playwright() as p:
+        browser, context = launch_context(
+            p, proxy, user_agent=USER_AGENT, engine='msedge', headless=False)
+        try:
+            page = context.pages[0] if context.pages else context.new_page()
+            login_url = f'{base_url}/login'
+            logger.info('JavDB: 检测到需要登录，已弹出浏览器窗口，请手动完成登录（完成后自动继续）')
+            print('JavDB: 已弹出浏览器窗口，请在窗口中登录javdb（登录后自动继续刮削）')
+            try:
+                page.goto(login_url, wait_until='domcontentloaded', timeout=60000)
+            except Exception as e:
+                logger.debug(f'JavDB: 打开登录页失败: {e}')
+            _dismiss_age_confirmation(page)
+            logged_in = False
+            # 最多等待30分钟，每3秒检查一次登录状态
+            for _ in range(600):
+                if page.is_closed():
+                    break
+                try:
+                    if 'login' not in page.url and page.locator("a[href*='sign_out']").count() > 0:
+                        logged_in = True
+                        break
+                except Exception:
+                    pass
+                page.wait_for_timeout(3000)
+            if logged_in:
+                logger.info('JavDB: 手动登录成功，继续抓取')
+            else:
+                logger.warning('JavDB: 登录窗口被关闭或超时，未能完成登录')
+            return logged_in
+        finally:
+            close_context(browser, context)
+
+
+def _normalize_actor_link(href):
+    """将演员个人页链接归一化为javdb.com主站的绝对地址"""
+    if not href:
+        return None
+    link = urljoin(permanent_url, href)
+    # 相对链接已按实际访问的域名展开，无论当前使用主站还是镜像站，统一改回主站域名
+    parts = urlsplit(link)
+    host = urlsplit(permanent_url).netloc
+    if parts.netloc and parts.netloc != host and 'javdb' in parts.netloc:
+        link = urlunsplit((parts.scheme, host, parts.path, parts.query, parts.fragment))
+    return link
+
+
+def parse_actress_entries(node) -> list:
+    """从「演員:」字段的节点中提取女优名和个人页链接（不含男优）
+
+    JavDB的页面结构存在新旧两个版本，这里同时兼容:
+    - 新版: 用a标签的class标记性别（actor-female / actor-male）
+    - 旧版: 用♀/♂符号标记性别，符号位于演员链接之前或链接内部
+
+    Args:
+        node: 「演員:」对应的span节点
+
+    Returns:
+        [list]: [{'name': 女优名, 'link': 个人页绝对链接或None}, ...]
+    """
+    actors = node.xpath("a")
+    if not actors:
+        return []
+    # 新版页面: 直接根据class判断性别
+    classes = [i.get('class') or '' for i in actors]
+    if any('actor-female' in i or 'actor-male' in i for i in classes):
+        entries = []
+        for actor, cls in zip(actors, classes):
+            if 'actor-female' not in cls:
+                continue
+            name = actor.text_content().strip()
+            if name:
+                entries.append({'name': name, 'link': _normalize_actor_link(actor.get('href'))})
+        return entries
+    # 旧版页面: 按文档顺序遍历，记录每个演员链接之前最近出现的性别符号
+    entries, gender = [], ''
+    for elem in node.iter():
+        if elem.tag in ('strong', 'b'):
+            text = elem.text or ''
+            if '♀' in text:
+                gender = '♀'
+            elif '♂' in text:
+                gender = '♂'
+        elif elem.tag == 'a':
+            # 性别符号也可能被包在演员链接内部
+            inner = elem.text_content()
+            if '♀' in inner:
+                cur = '♀'
+            elif '♂' in inner:
+                cur = '♂'
+            else:
+                cur = gender
+            name = inner.replace('♀', '').replace('♂', '').strip()
+            if cur == '♀' and name:
+                entries.append({'name': name, 'link': _normalize_actor_link(elem.get('href'))})
+    return entries
+
+
+def _human_pace(page, low=2.0, high=5.0):
+    """页间随机停顿：过快且规律的动作序列是反爬系统的典型特征"""
+    time.sleep(random.uniform(low, high))
+
+
+def _dismiss_age_confirmation(page):
+    """自动通过年龄确认弹窗（持久化profile下cookie长期有效，通常只需一次）
+
+    JavDB 的确认按钮为 `.over18-modal` 内的 `a.button.is-success`。
+    """
+    try:
+        modal = page.locator('.over18-modal.is-active')
+        if modal.count() == 0:
+            return
+        accept = modal.locator('a.button.is-success')
+        if accept.count() > 0:
+            accept.first.click(timeout=5000)
+            try:
+                page.wait_for_load_state('domcontentloaded', timeout=15000)
+            except PlaywrightTimeoutError:
+                pass
+            page.wait_for_timeout(800)
+            logger.debug('JavDB: 已自动通过年龄确认')
+    except Exception as e:
+        logger.debug(f'JavDB: 年龄确认处理失败: {e}')
 
 
 def _wait_for_content(page, selectors=()):
@@ -61,7 +240,7 @@ def _check_page_state(url, page):
     current_url = page.url
 
     if '/login' in current_url:
-        raise CredentialError('JavDB: 当前页面被重定向到登录页，暂未接入登录态')
+        raise CredentialError('JavDB: 当前页面被重定向到登录页，需要登录')
     if current_url.rstrip('/').endswith('/pay'):
         raise SitePermissionError(f"JavDB: 此资源被限制为仅VIP可见: '{url}'")
     if 'Attention Required! | Cloudflare' in title or 'cf-error-code' in content:
@@ -80,16 +259,34 @@ def _page_to_html(url, page):
 
 def get_html_wrapper(url, page, selectors=()):
     """使用 Playwright 打开页面并返回可 xpath 的 html"""
-    try:
-        page.goto(url, wait_until='domcontentloaded', timeout=60000)
-    except PlaywrightTimeoutError:
-        logger.debug(f'JavDB: 页面加载超时，尝试继续解析已加载内容: {url}')
+    for cnt in range(3):
+        try:
+            page.goto(url, wait_until='domcontentloaded', timeout=60000)
+            break
+        except PlaywrightTimeoutError:
+            logger.debug(f'JavDB: 页面加载超时，尝试继续解析已加载内容: {url}')
+            break
+        except PlaywrightError as e:
+            # 网络抖动时重试导航
+            if cnt == 2:
+                raise
+            logger.debug(f'JavDB: 页面导航失败，正在重试 ({cnt+1}/3): {e}')
+            page.wait_for_timeout(3000)
     try:
         page.wait_for_load_state('networkidle', timeout=10000)
     except PlaywrightTimeoutError:
         pass
     _wait_for_content(page, selectors)
     page.wait_for_timeout(1200)
+    # 首次访问时可能有年龄确认弹窗，先通过再解析内容
+    _dismiss_age_confirmation(page)
+    # 网络缓慢时content()可能返回进行中的空文档或抛错，稍候重试
+    for cnt in range(4):
+        try:
+            return _page_to_html(url, page)
+        except (PlaywrightError, etree.ParserError) as e:
+            logger.debug(f'JavDB: 读取页面内容失败，正在重试 ({cnt+1}/4): {e}')
+            page.wait_for_timeout(3000)
     return _page_to_html(url, page)
 
 
@@ -110,48 +307,43 @@ def _partial_parse_from_search(movie: MovieInfo, html, index, detail_url):
         movie.publish_date = publish_date[0].strip()
 
 
-def parse_data(movie: MovieInfo):
-    """从网页抓取并解析指定番号的数据
-    Args:
-        movie (MovieInfo): 要解析的影片信息，解析后的信息直接更新到此变量内
-    """
-    search_url = f'{base_url}/search?q={movie.dvdid}&f=all'
+# JavDB将部分带数字前缀的厂商番号收录为去掉数字前缀的形式（如 300MIUM-1443 → MIUM-1443）
+_SITE_SEARCH_ALIASES = {'300MIUM-': 'MIUM-'}
 
+
+def _site_search_id(dvdid: str) -> str:
+    """将文件名中的番号转换为JavDB站内实际使用的番号"""
+    upper = dvdid.upper()
+    for prefix, repl in _SITE_SEARCH_ALIASES.items():
+        if upper.startswith(prefix):
+            return repl + dvdid[len(prefix):]
+    return dvdid
+
+
+def _parse_once(movie: MovieInfo, search_url: str, search_id: str, engine: str):
+    """使用指定的浏览器引擎抓取并解析"""
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            proxy=_get_proxy_settings(),
-            args=['--disable-blink-features=AutomationControlled'],
-        )
-        context = browser.new_context(
-            locale='zh-CN',
-            user_agent=USER_AGENT,
-            viewport={'width': 1440, 'height': 2400},
-            java_script_enabled=True,
-        )
-        context.add_init_script(
-            """
-            Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-            window.chrome = window.chrome || { runtime: {} };
-            """
-        )
-        page = context.new_page()
+        proxy = _get_proxy_settings()
+        browser, context = _launch_context(p, proxy, engine)
+        page = context.pages[0] if context.pages else context.new_page()
         try:
             # JavDB搜索番号时会有多个搜索结果，从中查找匹配番号的那个
             html, _ = get_html_wrapper(search_url, page, selectors=("a.box", "div.video-title"))
             ids = list(map(str.lower, html.xpath("//div[@class='video-title']/strong/text()")))
             movie_urls = html.xpath("//a[@class='box']/@href")
-            match_count = len([i for i in ids if i == movie.dvdid.lower()])
+            match_count = len([i for i in ids if i == search_id.lower()])
             if match_count == 0:
                 raise MovieNotFoundError(__name__, movie.dvdid, ids)
             if match_count > 1:
-                raise MovieDuplicateError(__name__, movie.dvdid, match_count)
+                # javdb偶有同番号的重复条目（数据质量问题），取第一个匹配项
+                logger.warning(f"JavDB: '{search_id}' 存在{match_count}个完全匹配的搜索结果，取第一个")
 
-            index = ids.index(movie.dvdid.lower())
+            index = ids.index(search_id.lower())
             detail_url = movie_urls[index]
             if detail_url.startswith('/'):
                 detail_url = urljoin(permanent_url, detail_url)
 
+            _human_pace(page)
             try:
                 html2, actual_url = get_html_wrapper(
                     detail_url,
@@ -213,11 +405,8 @@ def parse_data(movie: MovieInfo):
                 subsite = pre_id.split('?')[0]
                 movie.uncensored = {'uncensored': True, 'tags': False}.get(subsite)
             actors_tag = info.xpath("//strong[text()='演員:']/../span")
-            actress = []
-            if actors_tag:
-                all_actors = actors_tag[0].xpath("a/text()")
-                genders = actors_tag[0].xpath("strong/text()")
-                actress = [i for i in all_actors if all_actors.index(i) < len(genders) and genders[all_actors.index(i)] == '♀']
+            actress_links = parse_actress_entries(actors_tag[0]) if actors_tag else []
+            actress = [i['name'] for i in actress_links]
             magnet = container.xpath("//div[@class='magnet-name column is-four-fifths']/a/@href")
 
             movie.dvdid = dvdid
@@ -230,10 +419,62 @@ def parse_data(movie: MovieInfo):
             movie.genre = genre
             movie.genre_id = genre_id
             movie.actress = actress
+            movie.actress_links = actress_links or None
             movie.magnet = [i.replace('[javdb.com]', '') for i in magnet]
         finally:
-            context.close()
-            browser.close()
+            close_context(browser, context)
+
+
+def parse_data(movie: MovieInfo):
+    """从网页抓取并解析指定番号的数据
+
+    遇到登录墙时：关闭当前抓取会话（释放profile锁），弹出有头浏览器窗口停在
+    登录页等待用户手动登录，登录完成后自动重建会话继续抓取。
+    Args:
+        movie (MovieInfo): 要解析的影片信息，解析后的信息直接更新到此变量内
+    """
+    search_id = _site_search_id(movie.dvdid)
+    search_url = f'{base_url}/search?q={search_id}&f=all'
+    proxy = _get_proxy_settings()
+    global _working_engine
+    errors = []
+    for engine in _candidate_engines():
+        for attempt in range(3):
+            try:
+                _parse_once(movie, search_url, search_id, engine)
+                _working_engine = engine
+                return
+            except CredentialError:
+                # 登录墙：按配置弹出有头窗口等待手动登录，然后重试当前引擎
+                if attempt == 2 or not Cfg().network.javdb_interactive_login:
+                    raise
+                if not _interactive_login(proxy):
+                    raise
+            except (PlaywrightError, SiteBlocked) as e:
+                logger.warning(f"JavDB: 浏览器引擎 '{engine}' 抓取失败，尝试下一个引擎: {e}")
+                errors.append(f'{engine}: {e}')
+                break
+    raise SiteBlocked("JavDB: 所有浏览器引擎均抓取失败: " + '; '.join(errors))
+
+
+def _open_html(url: str, selectors=()):
+    """用可用的浏览器引擎打开页面并返回可 xpath 的 html"""
+    errors = []
+    proxy = _get_proxy_settings()
+    for engine in _candidate_engines():
+        with sync_playwright() as p:
+            browser = context = None
+            try:
+                browser, context = _launch_context(p, proxy, engine)
+                page = context.pages[0] if context.pages else context.new_page()
+                html, _ = get_html_wrapper(url, page, selectors)
+                return html
+            except (PlaywrightError, SiteBlocked) as e:
+                logger.warning(f"JavDB: 浏览器引擎 '{engine}' 打开页面失败，尝试下一个引擎: {e}")
+                errors.append(f'{engine}: {e}')
+            finally:
+                close_context(browser, context)
+    raise SiteBlocked("JavDB: 所有浏览器引擎均抓取失败: " + '; '.join(errors))
 
 
 def parse_clean_data(movie: MovieInfo):
@@ -242,9 +483,13 @@ def parse_clean_data(movie: MovieInfo):
         parse_data(movie)
         # 检查封面URL是否真的存在对应图片
         if movie.cover is not None:
-            r = request.head(movie.cover)
-            if r.status_code != 200:
-                movie.cover = None
+            try:
+                r = request.head(movie.cover)
+                if r.status_code != 200:
+                    movie.cover = None
+            except requests.exceptions.RequestException as e:
+                # 封面图床偶发超时不应导致整个刮削失败，保留封面地址交给下载环节重试
+                logger.debug(f'JavDB: 封面地址检查失败，保留封面: {e}')
     except SiteBlocked:
         raise
         logger.error('JavDB: 可能触发了反爬虫机制，请稍后再试')
@@ -276,17 +521,7 @@ def collect_actress_alias(type=0, use_original=True):
     page_url = f"{base_url}/actors/{typeList[type]}"
     while True:
         try:
-            with sync_playwright() as p:
-                browser = p.chromium.launch(
-                    headless=True,
-                    proxy=_get_proxy_settings(),
-                    args=['--disable-blink-features=AutomationControlled'],
-                )
-                context = browser.new_context(locale='zh-CN', user_agent=USER_AGENT)
-                page = context.new_page()
-                html, _ = get_html_wrapper(page_url, page, selectors=("div.box.actor-box",))
-                context.close()
-                browser.close()
+            html = _open_html(page_url, selectors=("div.box.actor-box",))
             actors = html.xpath("//div[@class='box actor-box']/a")
 
             count = 0
@@ -297,17 +532,7 @@ def collect_actress_alias(type=0, use_original=True):
                 # actor_url = f"https://javdb.com{actor_url}"  # 构造演员主页的完整URL
 
                 # 进入演员主页，获取更多信息
-                with sync_playwright() as p:
-                    browser = p.chromium.launch(
-                        headless=True,
-                        proxy=_get_proxy_settings(),
-                        args=['--disable-blink-features=AutomationControlled'],
-                    )
-                    context = browser.new_context(locale='zh-CN', user_agent=USER_AGENT)
-                    page = context.new_page()
-                    actor_html, _ = get_html_wrapper(actor_url, page, selectors=("span.actor-section-name",))
-                    context.close()
-                    browser.close()
+                actor_html = _open_html(actor_url, selectors=("span.actor-section-name",))
                 # 解析演员所有名字信息
                 names_span = actor_html.xpath("//span[@class='actor-section-name']")[0]
                 aliases_span_list = actor_html.xpath("//span[@class='section-meta']")

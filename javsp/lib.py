@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 
-__all__ = ['re_escape', 'resource_path', 'strftime_to_minutes', 'detect_special_attr']
+__all__ = ['re_escape', 'resource_path', 'strftime_to_minutes', 'detect_special_attr', 'strip_video_marker']
 
 
 _special_chars_map = {i: '\\' + chr(i) for i in b'()[]{}?*+|^$\\.'}
@@ -13,6 +13,12 @@ def re_escape(s: str) -> str:
     """用来对字符串进行转义，以将转义后的字符串用于构造正则表达式"""
     pattern = s.translate(_special_chars_map)
     return pattern
+
+
+_VIDEO_MARKER_RE = re.compile(r'[ _-]+LTX$', re.I)
+def strip_video_marker(filename: str) -> str:
+    """去掉视频修复工具追加在扩展名后的'LTX'标记（如 'xxx.mp4 LTX' -> 'xxx.mp4'）"""
+    return _VIDEO_MARKER_RE.sub('', filename)
 
 
 def resource_path(path: str) -> str:

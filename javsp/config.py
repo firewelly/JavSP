@@ -41,6 +41,12 @@ class CrawlerID(str, Enum):
 
 class Network(BaseConfig):
     proxy_server: Url | None
+    # JavDB 站点: auto/official/mirror；auto 时配置了 proxy_server 用主站，否则用国内镜像
+    javdb_site: Literal['auto', 'official', 'mirror'] = 'auto'
+    # JavDB 抓取使用的浏览器引擎: auto/msedge/chromium/firefox
+    javdb_browser: Literal['auto', 'msedge', 'chromium', 'firefox'] = 'auto'
+    # 遇到JavDB登录墙时是否弹窗等待手动登录；false时直接跳过该影片（可稍后用镜像站补跑）
+    javdb_interactive_login: bool = True
     retry: NonNegativeInt = 3
     timeout: Duration
     proxy_free: Dict[CrawlerID, Url]
@@ -115,6 +121,8 @@ class Crawler(BaseConfig):
     sleep_after_scraping: Duration
     use_javdb_cover: UseJavDBCover
     normalize_actress_name: bool
+    # 是否将JavDB抓取到的完整数据落盘为sidecar JSON（供媒体库导入时免二次抓取）
+    save_sidecar_json: bool = True
 
 class MovieDefault(BaseConfig):
     title: str

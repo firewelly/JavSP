@@ -11,7 +11,9 @@ import requests
 import threading
 from typing import Dict, List
 
-sys.stdout.reconfigure(encoding='utf-8')
+# Windows 控制台默认编码可能不是 UTF-8；pythonw 等场景下 stdout 可能为 None
+if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8')
 
 import colorama
 import pretty_errors
@@ -35,8 +37,9 @@ for handler in root_logger.handlers:
 logger = logging.getLogger('main')
 
 
-from javsp.lib import resource_path
+from javsp.lib import resource_path, strip_video_marker
 from javsp.nfo import write_nfo
+from javsp.sidecar import write_sidecar_json
 from javsp.file import *
 from javsp.func import *
 from javsp.image import *
@@ -45,7 +48,7 @@ from javsp.web.base import download
 from javsp.web.exceptions import *
 from javsp.web.translate import translate_movie_info
 
-from javsp.config import Cfg, CrawlerID
+from javsp.config import Cfg, CrawlerID, UseJavDBCover
 from javsp.prompt import prompt
 
 actressAliasMap = {}
@@ -137,7 +140,9 @@ def parallel_crawler(movie: Movie, tqdm_bar=None):
     timeout = Cfg().network.retry * Cfg().network.timeout.total_seconds()
     for th in thread_pool:
         th: threading.Thread
-        th.join(timeout=timeout)
+        # 抓取器可声明自身的最坏耗时（如 Playwright 抓取器需要启动浏览器、多引擎回退）
+        join_timeout = getattr(sys.modules[th.name], 'CRAWLER_TIMEOUT', timeout)
+        th.join(timeout=join_timeout)
     # 根据抓取结果更新影片类型判定
     if movie.data_src == 'cid' and movie.dvdid:
         titles = [all_info[i].title for i in Cfg().crawler.selection[movie.data_src]]
@@ -153,8 +158,6 @@ def parallel_crawler(movie: Movie, tqdm_bar=None):
     all_info = {k:v for k,v in all_info.items() if hasattr(v, 'success')}
     for info in all_info.values():
         del info.success
-    # 删除all_info中键名中的'web.'
-    all_info = {k[4:]:v for k,v in all_info.items()}
     return all_info
 
 
@@ -318,7 +321,7 @@ def generate_names(movie: Movie):
         return
 
     copyd['num'] = copyd['num'] + movie.attr_str
-    longest_ext = max((os.path.splitext(i)[1] for i in movie.files), key=len)
+    longest_ext = max((os.path.splitext(strip_video_marker(i))[1] for i in movie.files), key=len)
     for end in range(len(ori_title_break), 0, -1):
         copyd['rawtitle'] = replace_illegal_chars(''.join(ori_title_break[:end]).strip())
         for sub_end in range(len(title_break), 0, -1):
@@ -503,15 +506,18 @@ def RunNormalMode(all_movies):
                                 speed = get_fmt_size(info['rate']) + '/s'
                                 logger.info(f"已下载剧照{pic_url} {id}.png: {width}x{height}, {filesize} [{elapsed}, {speed}]")
                             else:
-                                check_step(False, f"下载剧照{id}: {pic_url}失败")
-                        except:
-                            check_step(False, f"下载剧照{id}: {pic_url}失败")
+                                logger.warning(f"下载剧照{id}失败(已跳过): {pic_url}")
+                        except Exception as e:
+                            logger.warning(f"下载剧照{id}失败(已跳过): {pic_url}: {e}")
                         time.sleep(scrape_interval)
                 check_step(True)
 
             inner_bar.set_description('写入NFO')
             write_nfo(movie.info, movie.nfo_file)
             check_step(True)
+            # 仅当JavDB抓取成功时写出sidecar JSON，供媒体库导入时免二次抓取
+            if 'javdb' in all_info:
+                write_sidecar_json(movie, all_info['javdb'])
             if Cfg().summarizer.move_files:
                 inner_bar.set_description('移动影片文件')
                 movie.rename_files(Cfg().summarizer.path.hard_link)

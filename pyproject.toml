@@ -28,6 +28,8 @@ lxml = {extras = ["html-clean"], version = "^5.2.1"}
 confz = "^2.0.1"
 pydantic-extra-types = "^2.9.0"
 pendulum = "^3.0.0"
+playwright = "^1.65.0"
+pysocks = "^1.7.1"
 slimeface = "^2024.9.27"
 
 [tool.poetry.scripts]

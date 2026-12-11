@@ -1,0 +1,25 @@
+# JavSP Windows 运行依赖（系统 Python 3.12）
+# 安装示例（清华源）：
+#   uv pip install --python D:/bin/python3_12/python.exe -r requirements-windows.txt --index-url https://pypi.tuna.tsinghua.edu.cn/simple
+# 或：
+#   D:/bin/python3_12/python.exe -m pip install -r requirements-windows.txt -i https://mirrors.sjtug.sjtu.edu.cn/simple
+#
+# 说明：slimeface（AI 封面裁剪）默认配置未启用；未安装时裁剪会自动回退到 DefaultCropper。
+#      已验证 Windows/Python 3.12 有可用 wheel，如需该功能取消下一行注释。
+cloudscraper==1.2.71
+colorama>=0.4.6
+pillow>=10.1.0
+pretty-errors>=1.2.19
+requests>=2.31.0
+tqdm>=4.59.0
+cryptography>=42.0.5
+pycryptodome>=3.20.0
+lxml[html-clean]>=5.2.1
+confz>=2.0.1
+pydantic-extra-types>=2.9.0
+pendulum>=3.0.0
+playwright>=1.65.0
+PySocks>=1.7.1
+# slimeface==2024.9.27
+pywin32>=306; sys_platform == "win32"
+pywin32-ctypes>=0.2.2; sys_platform == "win32"

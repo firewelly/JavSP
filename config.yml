@@ -20,17 +20,27 @@ scanner:
   # 格式要求：https://docs.pydantic.dev/2.0/usage/types/bytesize/
   minimum_size: 232MiB
   skip_nfo_dir: yes
-  manual: yes
+  manual: no
 ################################
 network:
   # 设置代理服务器地址，支持 http, socks5/socks5h 代理，比如'http://127.0.0.1:1080'
   # null表示禁用代理
-  proxy_server: null
+  proxy_server: socks5h://127.0.0.1:1080
+  # JavDB 站点: auto/official/mirror
+  # auto: 配置了 proxy_server 时访问主站 javdb.com（实测 SOCKS5 更快），否则访问国内镜像 javdb582.com
+  # official: 强制使用主站（需可用的代理）；mirror: 强制使用国内镜像
+  javdb_site: official
+  # JavDB 抓取使用的浏览器引擎: auto/msedge/chromium/firefox
+  # auto: 依次尝试 msedge → firefox → chromium（均使用有头持久会话）
+  javdb_browser: auto
+  # 遇到登录墙时是否弹出浏览器窗口等待手动登录
+  # false: 直接跳过该影片（可稍后切 mirror 镜像站补跑）
+  javdb_interactive_login: false
   # 各个站点的免代理地址。地址失效时软件会自动尝试获取新地址，你也可以手动设置
   proxy_free:
     avsox: 'https://avsox.click'
     javbus: 'https://www.seedmm.help'
-    javdb: 'https://javdb368.com'
+    javdb: 'https://javdb582.com'
     javlib: 'https://www.y78k.com'
   # 网络问题导致抓取数据失败时的重试次数，通常3次就差不多了
   retry: 3
@@ -42,7 +52,7 @@ crawler:
   # 要使用的爬虫列表（汇总数据时从前到后进行）
   # airav avsox avwiki fanza fc2 fc2fan javbus javdb javlib javmenu jav321 mgstage prestige arzon arzon_iv
   selection:
-    normal: [airav, avsox, javbus, javdb, javlib, jav321, mgstage, prestige]
+    normal: [javdb]
     fc2: [fc2, avsox, javdb, javmenu, fc2ppvdb]
     cid: [fanza]
     getchu: [dl_getchu]
@@ -62,6 +72,9 @@ crawler:
   use_javdb_cover: fallback
   # 是否统一女优艺名。启用时会尝试将女优的多个艺名统一成一个
   normalize_actress_name: true
+  # 是否在视频文件夹内写出JavDB完整抓取数据（sidecar JSON，文件名跟随NFO，当前为 movie.json）
+  # 供媒体库导入时直接读取，避免再次访问JavDB详情页；仅在JavDB抓取成功时写出
+  save_sidecar_json: true
 
 ################################
 # 配置整理时的命名规则
@@ -74,7 +87,7 @@ summarizer:
   # 路径相关的选项
   path: 
     # 存放影片、封面等文件的文件夹路径
-    output_folder_pattern: '#整理完成/{actress}/[{num}] {title}'
+    output_folder_pattern: '#整理完成/{actress}/{num} {title}'
     # 影片、封面、nfo信息文件等的文件名将基于下面的规则来创建
     basename_pattern: '{num}'
     # 允许的最长文件路径（路径过长时将据此自动截短标题）
@@ -193,6 +206,6 @@ other:
   # 是否在stdin/stdout进行交互
   interactive: true
   # 是否允许检查更新。如果允许，在有新版本时会显示提示信息和新版功能
-  check_update: true
+  check_update: false
   # 是否允许检查到新版本时自动下载
   auto_update: false

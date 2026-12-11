@@ -3,6 +3,9 @@ __pycache__/
 *.py[cod]
 *$py.class
 
+# Playwright 持久化 profile（含登录态/cookies，勿提交）
+.playwright_user_data/
+
 # C extensions
 *.so
 

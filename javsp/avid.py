@@ -36,8 +36,16 @@ def get_id(filepath_str: str) -> str:
         match = re.search(r'259LUXU-(\d+)', norm, re.I)
         if match:
             return '259LUXU-' + match.group(1)
+    elif '300MIUM' in norm: # special case having form of '300mium', avoid matching as MIUM-xxx
+        match = re.search(r'300MIUM-(\d+)', norm, re.I)
+        if match:
+            return '300MIUM-' + match.group(1)
 
     else:
+        # 形如 (XXX-AV)(21545) 的番号（部分站点使用括号分段）
+        match = re.search(r'\(\s*([A-Z]{2,10}-[A-Z]{1,10})\s*\)\s*\(\s*(\d{2,6})\s*\)', norm)
+        if match:
+            return match.group(1) + '-' + match.group(2)
         # 先尝试移除可疑域名进行匹配，如果匹配不到再使用原始文件名进行匹配
         no_domain = re.sub(r'\w{3,10}\.(COM|NET|APP|XYZ)', '', norm, flags=re.I)
         if no_domain != norm:
