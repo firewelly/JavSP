@@ -24,7 +24,7 @@ pywin32 = {version = "^306", markers = "sys_platform == 'win32'"}
 pywin32-ctypes = {version = "^0.2.2", markers = "sys_platform == 'win32'"}
 cryptography = "^42.0.5"
 pycryptodome = "^3.20.0"
-lxml = {extras = ["html-clean"], version = "^5.2.1"}
+lxml = {extras = ["html-clean"], version = ">=5.2.1,<7.0.0"}
 confz = "^2.0.1"
 pydantic-extra-types = "^2.9.0"
 pendulum = "^3.0.0"
